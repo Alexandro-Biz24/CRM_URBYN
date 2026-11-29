@@ -26,6 +26,7 @@ api_router.include_router(auth.router, prefix="/auth", tags=["auth"])
 
 api_router.include_router(admin.router, prefix="/admin", tags=["admin"])
 api_router.include_router(pricing.router, prefix="/pricing", tags=["pricing"])
+# Solutions d'ombrage : hypothèses, chiffrage patio et demandes avec photos
 api_router.include_router(ombrage.router, prefix="/ombrage", tags=["ombrage"])
 
 # Métriques internes & fournisseur (dashboards)
