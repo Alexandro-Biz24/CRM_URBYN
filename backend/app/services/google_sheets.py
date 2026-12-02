@@ -288,6 +288,160 @@ def lookup_in_range(match_value: Any) -> dict[str, Any]:
     return lookup_product_column_value(match_value)
 
 
+def write_range(
+    spreadsheet_id: str,
+    range_a1: str,
+    rows: list[list[Any]],
+) -> dict[str, Any]:
+    """Écrit une plage dans un tableur précis, sans toucher à la config totem."""
+    sid = (spreadsheet_id or "").strip()
+    ref = (range_a1 or "").strip()
+    if not sid or not ref:
+        raise GoogleSheetsError("missing_ref", "Tableur ou plage manquant.")
+    token = _access_token()
+    url = f"{SHEETS_API}/{sid}/values/{quote(ref, safe='')}"
+    with httpx.Client(timeout=30.0) as client:
+        resp = client.put(
+            url,
+            headers={"Authorization": f"Bearer {token}"},
+            params={"valueInputOption": "USER_ENTERED"},
+            json={"range": ref, "majorDimension": "ROWS", "values": rows},
+        )
+    if resp.status_code == 403:
+        email = ""
+        try:
+            email = str(_load_service_account_info().get("client_email") or "")
+        except GoogleSheetsError:
+            email = ""
+        who = f" Partage le tableur avec {email} (éditeur)." if email else ""
+        raise GoogleSheetsError(
+            "sheets_forbidden",
+            "Le compte Google de la plateforme ne peut pas écrire dans ce tableur." + who,
+        )
+    if resp.status_code >= 400:
+        raise GoogleSheetsError(
+            "sheets_write_failed",
+            f"Écriture Sheets HTTP {resp.status_code}: {resp.text[:500]}",
+        )
+    return {"ok": True, "range": ref, "response": resp.json()}
+
+
+def read_ranges(spreadsheet_id: str, ranges: list[str]) -> list[list[list[Any]]]:
+    """Lit plusieurs plages d'un même tableur, dans l'ordre demandé."""
+    sid = (spreadsheet_id or "").strip()
+    refs = [(ref or "").strip() for ref in ranges]
+    if not sid or not refs or any(not ref for ref in refs):
+        raise GoogleSheetsError("missing_ref", "Tableur ou plage manquant.")
+    token = _access_token()
+    url = f"{SHEETS_API}/{sid}/values:batchGet"
+    params: list[tuple[str, str]] = [
+        ("majorDimension", "ROWS"),
+        ("valueRenderOption", "UNFORMATTED_VALUE"),
+    ]
+    params.extend(("ranges", ref) for ref in refs)
+    with httpx.Client(timeout=30.0) as client:
+        resp = client.get(url, headers={"Authorization": f"Bearer {token}"}, params=params)
+    if resp.status_code == 403:
+        email = ""
+        try:
+            email = str(_load_service_account_info().get("client_email") or "")
+        except GoogleSheetsError:
+            email = ""
+        who = f" Partage le tableur avec {email} (lecteur)." if email else ""
+        raise GoogleSheetsError(
+            "sheets_forbidden",
+            "Le compte Google de la plateforme ne peut pas lire ce tableur." + who,
+        )
+    if resp.status_code >= 400:
+        raise GoogleSheetsError(
+            "sheets_read_failed",
+            f"Lecture Sheets HTTP {resp.status_code}: {resp.text[:500]}",
+        )
+    # L'API renvoie les plages dans l'ordre de la requête.
+    return [list(item.get("values") or []) for item in (resp.json() or {}).get("valueRanges") or []]
+
+
+def read_range(
+    spreadsheet_id: str,
+    range_a1: str,
+    *,
+    formatted: bool = False,
+) -> list[list[Any]]:
+    """Lit une plage dans un tableur précis.
+
+    Par défaut les valeurs sont brutes. `formatted=True` reprend l'affichage
+    de la cellule (montants en euros, textes).
+    """
+    sid = (spreadsheet_id or "").strip()
+    ref = (range_a1 or "").strip()
+    if not sid or not ref:
+        raise GoogleSheetsError("missing_ref", "Tableur ou plage manquant.")
+    token = _access_token()
+    url = f"{SHEETS_API}/{sid}/values/{quote(ref, safe='')}"
+    render = "FORMATTED_VALUE" if formatted else "UNFORMATTED_VALUE"
+    with httpx.Client(timeout=30.0) as client:
+        resp = client.get(
+            url,
+            headers={"Authorization": f"Bearer {token}"},
+            params={"majorDimension": "ROWS", "valueRenderOption": render},
+        )
+    if resp.status_code == 403:
+        email = ""
+        try:
+            email = str(_load_service_account_info().get("client_email") or "")
+        except GoogleSheetsError:
+            email = ""
+        who = f" Partage le tableur avec {email} (lecteur)." if email else ""
+        raise GoogleSheetsError(
+            "sheets_forbidden",
+            "Le compte Google de la plateforme ne peut pas lire ce tableur." + who,
+        )
+    if resp.status_code >= 400:
+        raise GoogleSheetsError(
+            "sheets_read_failed",
+            f"Lecture Sheets HTTP {resp.status_code}: {resp.text[:500]}",
+        )
+    return list((resp.json() or {}).get("values") or [])
+
+
+def sheet_title(spreadsheet_id: str, gid: int) -> str:
+    """Nom d'onglet correspondant au gid de l'URL (`#gid=`)."""
+    sid = (spreadsheet_id or "").strip()
+    if not sid:
+        raise GoogleSheetsError("missing_ref", "Tableur manquant.")
+    token = _access_token()
+    url = f"{SHEETS_API}/{sid}"
+    with httpx.Client(timeout=30.0) as client:
+        resp = client.get(
+            url,
+            headers={"Authorization": f"Bearer {token}"},
+            params={"fields": "sheets.properties(sheetId,title)"},
+        )
+    if resp.status_code == 403:
+        email = ""
+        try:
+            email = str(_load_service_account_info().get("client_email") or "")
+        except GoogleSheetsError:
+            email = ""
+        who = f" Partage le tableur avec {email} (lecteur)." if email else ""
+        raise GoogleSheetsError(
+            "sheets_forbidden",
+            "Le compte Google de la plateforme ne peut pas lire ce tableur." + who,
+        )
+    if resp.status_code >= 400:
+        raise GoogleSheetsError(
+            "sheets_read_failed",
+            f"Lecture Sheets HTTP {resp.status_code}: {resp.text[:500]}",
+        )
+    for sheet in (resp.json() or {}).get("sheets") or []:
+        props = sheet.get("properties") or {}
+        if props.get("sheetId") == gid:
+            title = str(props.get("title") or "").strip()
+            if title:
+                return title
+    raise GoogleSheetsError("sheet_missing", f"Onglet gid {gid} introuvable.")
+
+
 def write_and_lookup(
     region: Any,
     terrain_category: Any,

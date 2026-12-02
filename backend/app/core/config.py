@@ -32,6 +32,10 @@ class Settings(BaseSettings):
     SMTP_FROM: str | None = None
     SMTP_USE_TLS: bool = True
 
+    # Destinataire interne des demandes « solution d'ombrage patio ».
+    # Vide = aucune notification envoyée (la demande reste enregistrée en base).
+    OMBRAGE_DEMANDE_EMAIL: str = ""
+
     ADMIN_ID: str = ""
     ADMIN_PWD: str = ""
 
@@ -66,6 +70,13 @@ class Settings(BaseSettings):
     # Credentials dédiées Sheets (chemin JSON ou JSON inline).
     # Si vide → fallback sur GOOGLE_SERVICE_ACCOUNT_JSON.
     GOOGLE_SHEETS_SERVICE_ACCOUNT_JSON: str | None = None
+
+    # Classeur patio (écriture Hypothèses A6:E15). Distinct du tableur totem.
+    # Même compte de service que GOOGLE_SHEETS_SERVICE_ACCOUNT_JSON.
+    PATIO_SPREADSHEET_ID: str = ""
+    # Classeur des résultats affichés (couverture repliable). gid = #gid= de l'URL.
+    PATIO_RESULTATS_SPREADSHEET_ID: str = ""
+    PATIO_RESULTATS_SHEET_GID: int = 0
 
     @property
     def admin_id(self) -> str:
