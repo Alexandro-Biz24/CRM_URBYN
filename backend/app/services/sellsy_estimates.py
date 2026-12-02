@@ -16,7 +16,7 @@ from decimal import Decimal
 from typing import Any
 
 from sqlalchemy import select
-from sqlalchemy.orm import Session
+from sqlalchemy.orm import Session, selectinload
 
 from app.core.config import settings
 from app.models import ClientOrder, Company, CompanyUser, Product, ProductTranslation, UserProfile
@@ -1444,6 +1444,182 @@ def _bind_estimate(opportunity_id: int, estimate_id: int, number: str, order_id:
         )
     except SellsyError as exc:
         logger.warning("Lien devis %s vers opportunité %s : %s", estimate_id, opportunity_id, exc)
+
+
+def _adresse_compte(company: Company) -> tuple[str | None, str | None, str | None]:
+    """Pays, code postal et ville du siège rattaché à la société en base."""
+    for address in sorted(
+        list(company.addresses or []),
+        key=lambda row: (0 if _fold(row.type) in {"headquarter", "siege", "siege social"} or row.is_primary else 1),
+    ):
+        if (address.city or "").strip() and (address.zip_code or "").strip():
+            return address.country_code, address.zip_code, address.city
+    return None, None, None
+
+
+def _valeurs_patio(fields: list[dict]) -> list[dict]:
+    """Solution et service proposé : Patio. La formule n'est pas choisie sur une étude."""
+    values: list[dict] = []
+    for field in fields:
+        name = _fold(str(field.get("name") or ""))
+        kind = str(field.get("type") or "")
+        choices = _field_choices(field)
+        if "solution" in name and "service" not in name:
+            picked = _choice_ids(choices, ["Patio"])
+            if picked and kind == "checkbox":
+                values.append({"id": int(field["id"]), "value": picked})
+            elif picked:
+                values.append({"id": int(field["id"]), "value": picked[0]})
+            continue
+        if "service propose" in name:
+            choice = _match_label(choices, ["patio", "ombrage"])
+            if choice is not None:
+                values.append({"id": int(field["id"]), "value": choice})
+    return values
+
+
+def _code_opportunite(created: dict, opportunity_id: int) -> str:
+    number = str(created.get("number") or "").strip()
+    if number.upper().startswith("OPP"):
+        return number
+    fetched = _api("GET", f"/opportunities/{opportunity_id}")
+    number = str((fetched or {}).get("number") or "").strip()
+    if number.upper().startswith("OPP"):
+        return number
+    raise SellsyError("Sellsy n'a pas renvoyé le code OPP- de l'opportunité.")
+
+
+def creer_opportunite_patio(
+    db: Session,
+    *,
+    user_id: int,
+    first_name: str,
+    last_name: str,
+    email: str,
+    phone: str | None,
+    title: str | None,
+    amount_ht: float,
+) -> dict[str, Any]:
+    """Prospect puis opportunité Patio. Aucun devis n'est créé."""
+    company = db.scalars(
+        select(Company)
+        .join(CompanyUser, CompanyUser.company_tva_intra_com == Company.tva_intra_com)
+        .where(CompanyUser.user_id == user_id)
+        .options(selectinload(Company.addresses))
+        .order_by(CompanyUser.id.desc())
+    ).first()
+    if company is None:
+        raise SellsyError("Aucune entreprise n'est rattachée à ce compte.")
+
+    company_id = _find_or_create_prospect(company)
+    contact_id = _ensure_main_contact(
+        company_id,
+        first_name=first_name,
+        last_name=last_name,
+        email=email,
+        phone=phone,
+        title=title,
+    )
+    if contact_id and email:
+        try:
+            fiche = _api("GET", f"/contacts/{contact_id}")
+            if not str((fiche or {}).get("email") or "").strip():
+                _api("PUT", f"/contacts/{contact_id}", {"email": email})
+        except SellsyError as exc:
+            logger.warning("Email du contact Sellsy %s non enregistré : %s", contact_id, exc)
+    _ensure_company_address(company_id, company, None)
+
+    country, postal, city = _adresse_compte(company)
+    zone = _zone_code(country, postal)
+    client = _name_token(_real_company_name(company.company_name)) or "CLIENT"
+    city_token = _name_token(city) or "VILLE"
+    name = f"{zone}-{client}-{city_token}-PATIO-{date.today().strftime('%Y%m')}"[:250]
+
+    pipelines = _list_pages("/opportunities/pipelines")
+    pipeline = next((row for row in pipelines if _fold(str(row.get("name") or "")).startswith("commercial")), None)
+    if pipeline is None:
+        raise SellsyError("Pipeline Commercial introuvable dans Sellsy.")
+    steps = _list_pages(f"/opportunities/pipelines/{int(pipeline['id'])}/steps")
+    step = next(
+        (
+            row
+            for row in steps
+            if "qualif" in _fold(str(row.get("name") or ""))
+            and str(row.get("name") or "").strip()[:1] == "2"
+        ),
+        None,
+    )
+    if step is None:
+        step = next((row for row in steps if "qualif" in _fold(str(row.get("name") or ""))), None)
+    if step is None:
+        raise SellsyError("Étape « 2- qualifié » introuvable dans le pipeline Commercial.")
+
+    source_id = None
+    for row in _list_pages("/opportunities/sources"):
+        if _fold(str(row.get("name") or "")) == "urbyn":
+            source_id = int(row["id"])
+            break
+
+    staff_id = None
+    try:
+        for row in _list_pages("/staffs"):
+            first = _fold(str(row.get("first_name") or row.get("firstname") or ""))
+            last = _fold(str(row.get("last_name") or row.get("lastname") or ""))
+            if last == "rein" and first.startswith("stephane"):
+                staff_id = int(row["id"])
+                break
+    except SellsyError as exc:
+        logger.warning("Collaborateur Sellsy illisible : %s", exc)
+
+    related: list[dict[str, Any]] = [{"type": "company", "id": company_id}]
+    if contact_id:
+        related.append({"type": "contact", "id": contact_id})
+    payload: dict[str, Any] = {
+        "name": name,
+        "status": "open",
+        "pipeline": int(pipeline["id"]),
+        "step": int(step["id"]),
+        "amount": _money(amount_ht),
+        "due_date": (date.today() + timedelta(days=21)).isoformat(),
+        "related": related,
+        "note": "Étude d'ombrage patio. Les deux solutions sont présentées, aucune formule n'est retenue.",
+    }
+    if source_id:
+        payload["source"] = source_id
+    if staff_id:
+        payload["owner_id"] = staff_id
+        payload["assigned_staff_ids"] = [staff_id]
+
+    created = _api("POST", "/opportunities", payload)
+    opportunity_id = int(created["id"])
+    code = _code_opportunite(created if isinstance(created, dict) else {}, opportunity_id)
+    warnings: list[str] = []
+    if source_id is None:
+        warnings.append("La source Urbyn n'existe pas dans Sellsy.")
+    if staff_id is None:
+        warnings.append("Stéphane REIN n'a pas été trouvé parmi les collaborateurs.")
+    try:
+        fields = _api(
+            "POST",
+            "/custom-fields/search?limit=100",
+            {"filters": {"related_object": "opportunity"}},
+        )
+        values = _valeurs_patio(list(fields.get("data") or []))
+        if values:
+            _api("PUT", f"/opportunities/{opportunity_id}/custom-fields", values)
+        else:
+            warnings.append("Les champs Solution et Service proposé n'ont pas été reconnus.")
+    except SellsyError as exc:
+        warnings.append(f"Champs personnalisés non enregistrés : {exc}")
+        logger.warning("Champs opportunité patio %s : %s", opportunity_id, exc)
+
+    return {
+        "id": opportunity_id,
+        "number": code,
+        "name": name,
+        "company_name": _real_company_name(company.company_name),
+        "message": " ".join(warnings),
+    }
 
 
 def attach_sellsy_estimate(db: Session, order: ClientOrder) -> None:

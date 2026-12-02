@@ -71,6 +71,13 @@ class Settings(BaseSettings):
     # Si vide → fallback sur GOOGLE_SERVICE_ACCOUNT_JSON.
     GOOGLE_SHEETS_SERVICE_ACCOUNT_JSON: str | None = None
 
+    # Classeur patio (écriture Hypothèses A6:E15). Distinct du tableur totem.
+    # Même compte de service que GOOGLE_SHEETS_SERVICE_ACCOUNT_JSON.
+    PATIO_SPREADSHEET_ID: str = ""
+    # Classeur des résultats affichés (couverture repliable). gid = #gid= de l'URL.
+    PATIO_RESULTATS_SPREADSHEET_ID: str = ""
+    PATIO_RESULTATS_SHEET_GID: int = 0
+
     @property
     def admin_id(self) -> str:
         return self.ADMIN_ID.strip()

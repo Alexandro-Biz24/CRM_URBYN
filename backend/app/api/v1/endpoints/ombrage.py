@@ -1,3 +1,5 @@
+import logging
+
 from fastapi import APIRouter, Depends, File, Form, HTTPException, Response, UploadFile, status
 from pydantic import BaseModel, Field, ValidationError
 from sqlalchemy.orm import Session
@@ -6,17 +8,33 @@ from app.core.admin_deps import require_admin
 from app.core.deps import get_db
 from app.models.ombrage_patio import OmbragePatioDemande, OmbragePatioPhoto
 from app.schemas.patio_ombrage import PatioDemande, PatioQuoteRequest
+from app.schemas.supplier_portal import PortalSession
 from app.services.google_sheets import GoogleSheetsError
-from app.services.patio_ombrage import MAX_PATIOS, DimensionsImpossibles, public_quote
+from app.services.patio_ombrage import (
+    DUREE_ANNEES_MAX,
+    DUREE_ANNEES_MIN,
+    MAX_PATIOS,
+    DimensionsImpossibles,
+    public_quote,
+)
 from app.services.patio_ombrage_demandes import (
     MAX_PHOTO_BYTES,
+    EtudeError,
     PhotoInvalide,
     PhotoRecue,
     enregistrer_demande,
+    envoyer_etude,
     notifier_demande,
     to_patio_inputs,
 )
-from app.services.patio_sheets import write_patio_hypotheses
+from app.services.patio_sheets import (
+    MAX_PATIOS_FEUILLE,
+    appliquer_duree_mois,
+    lire_affichage_offres,
+    write_patio_hypotheses,
+)
+
+logger = logging.getLogger(__name__)
 
 router = APIRouter()
 
@@ -48,7 +66,7 @@ def enregistrer_hypotheses_patios(body: PatioHypothesesIn) -> dict:
 def quote_patios(body: PatioQuoteRequest) -> dict:
     """Chiffrage par patio : prix de vente uniquement, aucun coût ni marge."""
     try:
-        return public_quote(
+        devis = public_quote(
             to_patio_inputs(body),
             verification_annuelle=body.verification_annuelle,
             intervention_saisonniere=body.intervention_saisonniere,
@@ -59,6 +77,48 @@ def quote_patios(body: PatioQuoteRequest) -> dict:
             status_code=422,
             detail={"code": "dimensions_impossibles", "message": str(exc)},
         ) from exc
+    try:
+        devis["affichage"] = lire_affichage_offres(len(devis.get("patios") or []))
+    except GoogleSheetsError as exc:
+        logger.warning("Totaux repliables du classeur indisponibles : %s", exc.message)
+    return devis
+
+
+class PatioDureeIn(BaseModel):
+    duree_annees: int = Field(ge=DUREE_ANNEES_MIN, le=DUREE_ANNEES_MAX)
+    nb_patios: int = Field(ge=1, le=MAX_PATIOS_FEUILLE)
+
+
+@router.post("/patios/duree")
+def appliquer_duree_patio(body: PatioDureeIn) -> dict:
+    """Écrit la durée en mois (années × 12) dans Hypothèses!B92 et relit Q25."""
+    try:
+        return appliquer_duree_mois(body.duree_annees * 12, body.nb_patios)
+    except GoogleSheetsError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_502_BAD_GATEWAY,
+            detail={"code": exc.code, "message": exc.message},
+        ) from exc
+
+
+class PatioEtudeIn(BaseModel):
+    session: PortalSession
+
+
+@router.post("/patios/etude")
+def recevoir_etude(body: PatioEtudeIn, db: Session = Depends(get_db)) -> dict:
+    """Envoie l'étude à l'email du compte. Le contenu détaillé sera branché ensuite."""
+    try:
+        email = envoyer_etude(db, body.session)
+    except EtudeError as exc:
+        if exc.code == "session_mismatch":
+            http_code = status.HTTP_401_UNAUTHORIZED
+        elif exc.code == "no_company":
+            http_code = status.HTTP_400_BAD_REQUEST
+        else:
+            http_code = status.HTTP_502_BAD_GATEWAY
+        raise HTTPException(status_code=http_code, detail={"code": exc.code, "message": exc.message}) from exc
+    return {"email": email}
 
 
 @router.post("/patios/demandes", status_code=status.HTTP_201_CREATED)
