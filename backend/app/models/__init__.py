@@ -44,3 +44,6 @@ from .review_translation import ReviewTranslation
 
 # Solutions d'ombrage — demandes de chiffrage patio
 from .ombrage_patio import OmbragePatioDemande, OmbragePatioPhoto
+
+# Habillage d'échafaudage — demandes de devis
+from .echafaudage import EchafaudageDemande

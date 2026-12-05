@@ -35,6 +35,8 @@ class Settings(BaseSettings):
     # Destinataire interne des demandes « solution d'ombrage patio ».
     # Vide = aucune notification envoyée (la demande reste enregistrée en base).
     OMBRAGE_DEMANDE_EMAIL: str = ""
+    # Idem pour les demandes « habillage d'échafaudage ».
+    ECHAFAUDAGE_DEMANDE_EMAIL: str = ""
 
     ADMIN_ID: str = ""
     ADMIN_PWD: str = ""
