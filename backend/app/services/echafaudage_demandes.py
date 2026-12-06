@@ -3,11 +3,13 @@
 from __future__ import annotations
 
 import logging
+import re
+from dataclasses import dataclass
 
 from sqlalchemy.orm import Session
 
 from app.core.config import settings
-from app.models.echafaudage import EchafaudageDemande
+from app.models.echafaudage import EchafaudageDemande, EchafaudageFichier
 from app.schemas.echafaudage import Demande, DevisRequest
 from app.services.echafaudage_chiffrage import (
     SOLUTION_CADRE,
@@ -19,6 +21,79 @@ from app.services.echafaudage_chiffrage import (
 from app.services.email_sender import EmailDeliveryError, send_internal_notification
 
 logger = logging.getLogger(__name__)
+
+# Pièces déposées par le client avec sa demande.
+CATEGORIES = {
+    "documents": "Plan d'échafaudage / document d'appel d'offre",
+    "photo": "Photo du site / de la façade",
+    "graphisme": "Élément graphique",
+}
+MAX_FICHIER_BYTES = 10 * 1024 * 1024
+MAX_FICHIERS = 20
+# Au-delà, les pièces restent en base mais ne sont plus jointes à l'email.
+MAX_EMAIL_BYTES = 20 * 1024 * 1024
+
+# Le type est déduit du contenu, jamais du nom ni de l'en-tête Content-Type,
+# tous deux fournis par le client.
+_SIGNATURES: list[tuple[bytes, str, str]] = [
+    (b"\xff\xd8\xff", "image/jpeg", "jpg"),
+    (b"\x89PNG\r\n\x1a\n", "image/png", "png"),
+    (b"%PDF-", "application/pdf", "pdf"),
+    (b"AC10", "application/acad", "dwg"),
+    (b"8BPS", "image/vnd.adobe.photoshop", "psd"),
+    (b"%!PS", "application/postscript", "eps"),
+    (b"\xc5\xd0\xd3\xc6", "application/postscript", "eps"),
+]
+
+
+class FichierInvalide(ValueError):
+    """Pièce refusée : format non reconnu, fichier trop lourd ou trop de pièces."""
+
+
+@dataclass(frozen=True)
+class FichierRecu:
+    categorie: str
+    nom: str
+    data: bytes
+
+
+# Formats bureautiques (CCTP, bordereaux…) : une signature commune à plusieurs
+# extensions ; l'extension du nom départage, mais seulement entre ces choix.
+_FAMILLES: list[tuple[bytes, dict[str, str]]] = [
+    (
+        b"PK\x03\x04",
+        {
+            "docx": "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+            "xlsx": "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+            "zip": "application/zip",
+        },
+    ),
+    (b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1", {"doc": "application/msword", "xls": "application/vnd.ms-excel"}),
+]
+FORMATS = "PDF, JPEG, PNG, WebP, DWG, PSD, EPS, Word, Excel, ZIP"
+
+
+def detecter_fichier(data: bytes, nom: str = "") -> tuple[str, str]:
+    """Renvoie (type MIME, extension) d'après la signature du fichier."""
+    for signature, choix in _FAMILLES:
+        if data.startswith(signature):
+            extension = nom.rsplit(".", 1)[-1].lower() if "." in nom else ""
+            if extension in choix:
+                return choix[extension], extension
+            raise FichierInvalide(f"Format non reconnu : {FORMATS} attendu.")
+    for signature, mime, extension in _SIGNATURES:
+        if data.startswith(signature):
+            return mime, extension
+    if data[:4] == b"RIFF" and data[8:12] == b"WEBP":
+        return "image/webp", "webp"
+    raise FichierInvalide(f"Format non reconnu : {FORMATS} attendu.")
+
+
+def _nom_sur(nom: str, extension: str, rang: int) -> str:
+    """Nom de fichier sans chemin ni caractère étrange, avec la vraie extension."""
+    base = re.sub(r"[^A-Za-z0-9._-]+", "-", nom.replace("\\", "/").rsplit("/", 1)[-1])
+    base = base.rsplit(".", 1)[0].strip("-._")[:80] or f"fichier-{rang}"
+    return f"{base}.{extension}"
 
 
 def to_segments(demande: DevisRequest) -> list[list[Segment]]:
@@ -41,9 +116,38 @@ def calculer(demande: DevisRequest) -> dict:
     return devis_public(to_segments(demande), Options(**demande.options.model_dump()))
 
 
-def enregistrer_demande(db: Session, demande: Demande) -> EchafaudageDemande:
-    """Recalcule le devis côté serveur puis enregistre la demande."""
+def _fichiers_valides(demande: Demande, recus: list[FichierRecu]) -> list[EchafaudageFichier]:
+    if len(recus) > MAX_FICHIERS:
+        raise FichierInvalide(f"{MAX_FICHIERS} fichiers au maximum.")
+    lignes = []
+    for rang, recu in enumerate(recus, start=1):
+        if recu.categorie not in CATEGORIES:
+            raise FichierInvalide("Catégorie de fichier inconnue.")
+        if recu.categorie == "graphisme" and not demande.options.graphisme:
+            raise FichierInvalide("Éléments graphiques reçus sans l'option Graphisme.")
+        if not recu.data:
+            raise FichierInvalide("Fichier vide.")
+        if len(recu.data) > MAX_FICHIER_BYTES:
+            raise FichierInvalide(f"Fichier trop lourd ({MAX_FICHIER_BYTES // (1024 * 1024)} Mo au maximum).")
+        mime, extension = detecter_fichier(recu.data, recu.nom)
+        lignes.append(
+            EchafaudageFichier(
+                categorie=recu.categorie,
+                filename=_nom_sur(recu.nom, extension, rang),
+                content_type=mime,
+                size=len(recu.data),
+                data=recu.data,
+            )
+        )
+    return lignes
+
+
+def enregistrer_demande(
+    db: Session, demande: Demande, fichiers: list[FichierRecu] | None = None
+) -> EchafaudageDemande:
+    """Recalcule le devis côté serveur puis enregistre la demande et ses pièces."""
     devis = calculer(demande)
+    pieces = _fichiers_valides(demande, fichiers or [])
     ligne = EchafaudageDemande(
         prenom=demande.contact.prenom,
         nom=demande.contact.nom,
@@ -60,6 +164,9 @@ def enregistrer_demande(db: Session, demande: Demande) -> EchafaudageDemande:
         options=demande.options.model_dump(),
         toiles=demande.model_dump(include={"toiles"})["toiles"],
         devis=devis,
+        description_projet=demande.description_projet,
+        description_graphique=demande.description_graphique if demande.options.graphisme else "",
+        fichiers=pieces,
     )
     db.add(ligne)
     db.commit()
@@ -97,6 +204,41 @@ def _resume_pans(toiles: list) -> list[str]:
                     for t in travees
                 )
             )
+    return lignes
+
+
+def _taille(octets: int) -> str:
+    return f"{octets / (1024 * 1024):.1f}".replace(".", ",") + " Mo" if octets >= 1024 * 1024 else f"{max(1, octets // 1024)} Ko"
+
+
+def _resume_complements(ligne: EchafaudageDemande) -> list[str]:
+    """Informations complémentaires : enseigne, projet graphique et pièces déposées."""
+    lignes: list[str] = []
+    if ligne.description_projet:
+        lignes += [
+            "Description du projet par le client :",
+            *[f"  {texte}" for texte in ligne.description_projet.splitlines()],
+            "",
+        ]
+    if ligne.options.get("demande_enseigne"):
+        lignes += [
+            "Demande d'enseigne temporaire : le client a été prévenu que nous reviendrons vers lui "
+            "pour lui demander des informations complémentaires.",
+            "",
+        ]
+    if ligne.options.get("graphisme"):
+        lignes += [
+            "Graphisme demandé. Projet graphique décrit par le client :",
+            *[f"  {texte}" for texte in (ligne.description_graphique or "(aucune description)").splitlines()],
+            "",
+        ]
+    if ligne.fichiers:
+        lignes.append("Pièces déposées :")
+        for fichier in ligne.fichiers:
+            lignes.append(f"  - {CATEGORIES[fichier.categorie]} : {fichier.filename} ({_taille(fichier.size)})")
+        lignes.append("")
+    else:
+        lignes += ["Aucune pièce déposée (plan d'échafaudage, appel d'offre, photos du site et de la façade).", ""]
     return lignes
 
 
@@ -159,6 +301,7 @@ def texte_demande(ligne: EchafaudageDemande) -> str:
         f"Devis Urbanize : {_eur(devis_urbanize['ht'])} HT, {_eur(devis_urbanize['ttc'])} TTC ; "
         f"acompte {_eur(devis_urbanize['acompte_ttc'])} TTC",
         "",
+        *_resume_complements(ligne),
         "Échafaudage décrit (le découpage en travées est indicatif) :",
         *_resume_pans(ligne.toiles),
         "",
@@ -173,13 +316,27 @@ def notifier_demande(ligne: EchafaudageDemande) -> bool:
     if not destinataire:
         logger.info("Demande échafaudage n°%s enregistrée (aucun destinataire configuré)", ligne.id)
         return False
+    joints: list[tuple[str, str, bytes]] = []
+    total = 0
+    for fichier in ligne.fichiers:
+        if total + fichier.size > MAX_EMAIL_BYTES:
+            continue
+        total += fichier.size
+        joints.append((f"{fichier.categorie}-{fichier.filename}", fichier.content_type, fichier.data))
+    texte = texte_demande(ligne)
+    if len(joints) < len(ligne.fichiers):
+        texte += (
+            f"\n\n{len(ligne.fichiers) - len(joints)} pièce(s) trop volumineuse(s) pour l'email : "
+            "à télécharger depuis le back-office."
+        )
     try:
         send_internal_notification(
             to_email=destinataire,
             subject=f"Urbyn — Demande de devis officiel, habillage d'échafaudage n° {ligne.id} "
             f"({ligne.societe or ligne.nom})",
-            text=texte_demande(ligne),
+            text=texte,
             reply_to=ligne.email,
+            attachments=joints,
         )
     except EmailDeliveryError as exc:
         logger.error("Notification de la demande échafaudage n°%s non envoyée : %s", ligne.id, exc)

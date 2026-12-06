@@ -46,4 +46,4 @@ from .review_translation import ReviewTranslation
 from .ombrage_patio import OmbragePatioDemande, OmbragePatioPhoto
 
 # Habillage d'échafaudage — demandes de devis
-from .echafaudage import EchafaudageDemande
+from .echafaudage import EchafaudageDemande, EchafaudageFichier

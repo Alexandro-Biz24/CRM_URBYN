@@ -85,3 +85,7 @@ class Demande(DevisRequest):
     solution: Literal["sans-cadre", "cadre-deporte"]
     contact: Contact
     chantier: Chantier
+    # Description libre du projet.
+    description_projet: Annotated[str, StringConstraints(strip_whitespace=True, max_length=3000)] = ""
+    # Projet graphique, utile seulement avec l'option Graphisme.
+    description_graphique: Annotated[str, StringConstraints(strip_whitespace=True, max_length=3000)] = ""
