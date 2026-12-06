@@ -47,3 +47,4 @@ from .ombrage_patio import OmbragePatioDemande, OmbragePatioPhoto
 
 # Habillage d'échafaudage — demandes de devis
 from .echafaudage import EchafaudageDemande, EchafaudageFichier
+from .facade import FacadeDemande, FacadeFichier

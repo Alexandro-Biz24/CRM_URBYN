@@ -53,7 +53,7 @@ async def creer_demande(
     except ValidationError as exc:
         raise HTTPException(
             status_code=422,
-            detail={"code": "demande_invalide", "errors": exc.errors(include_input=False)},
+            detail={"code": "demande_invalide", "errors": exc.errors(include_input=False, include_context=False)},
         ) from exc
 
     if len(fichiers) != len(categories) or len(fichiers) > MAX_FICHIERS:

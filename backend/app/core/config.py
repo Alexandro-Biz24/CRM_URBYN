@@ -37,6 +37,7 @@ class Settings(BaseSettings):
     OMBRAGE_DEMANDE_EMAIL: str = ""
     # Idem pour les demandes « habillage d'échafaudage ».
     ECHAFAUDAGE_DEMANDE_EMAIL: str = ""
+    FACADE_DEMANDE_EMAIL: str = ""
 
     ADMIN_ID: str = ""
     ADMIN_PWD: str = ""

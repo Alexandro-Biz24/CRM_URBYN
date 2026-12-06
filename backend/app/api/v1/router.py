@@ -10,6 +10,7 @@ from app.api.v1.endpoints import (
     clients_v2,
     documents,
     echafaudage,
+    facade,
     metrics,
     ombrage,
     pricing,
@@ -31,6 +32,9 @@ api_router.include_router(pricing.router, prefix="/pricing", tags=["pricing"])
 api_router.include_router(ombrage.router, prefix="/ombrage", tags=["ombrage"])
 # Habillage d'échafaudage : chiffrage et demandes de devis
 api_router.include_router(echafaudage.router, prefix="/echafaudage", tags=["echafaudage"])
+
+# Habillage de façade : demandes de devis (rue et mur)
+api_router.include_router(facade.router, prefix="/facade", tags=["facade"])
 
 # Métriques internes & fournisseur (dashboards)
 api_router.include_router(metrics.router, prefix="/metrics", tags=["metrics"])
