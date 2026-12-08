@@ -161,7 +161,11 @@ def enregistrer_demande(
         chantier_ville=demande.chantier.ville,
         chantier_pays=demande.chantier.pays,
         solution=demande.solution,
-        options=demande.options.model_dump(),
+        # Les pieds sont rangés avec les options : pas de colonne ni de migration en plus.
+        options={
+            **demande.options.model_dump(),
+            **({"pieds": demande.pieds.model_dump()} if demande.pieds else {}),
+        },
         toiles=demande.model_dump(include={"toiles"})["toiles"],
         devis=devis,
         description_projet=demande.description_projet,
@@ -205,6 +209,52 @@ def _resume_pans(toiles: list) -> list[str]:
                 )
             )
     return lignes
+
+
+HABILLAGES_PIEDS = {"gainee": "toile imprimée gainée", "chassis": "châssis bois"}
+FILES_PIEDS = {"rue": "côté rue", "batiment": "côté bâtiment"}
+
+
+def _resume_pieds(pieds: dict | None) -> list[str]:
+    """Profondeur et pieds, quand la toile démarre à 2 m ou plus."""
+    if not pieds:
+        return []
+    positions = pieds["positions"]
+    lignes = [f"Profondeur de l'échafaudage : {_nombre(pieds['profondeur'])} m"]
+    if not positions:
+        return [*lignes, "Pieds : aucun positionné par le client.", ""]
+    habilles = [
+        f"{titre} sur {nombre}"
+        for code, titre in HABILLAGES_PIEDS.items()
+        if (nombre := sum(p.get("habillage") == code for p in positions))
+    ]
+    lignes.append(
+        f"Pieds positionnés : {len(positions)} — "
+        + (f"habillage : {', '.join(habilles)}. NON COMPRIS dans les montants, à définir avec le client."
+           if habilles else "sans habillage demandé.")
+    )
+    groupes: dict[tuple[int, str], list[dict]] = {}
+    for pied in positions:
+        groupes.setdefault((pied["pan"], pied["file"]), []).append(pied)
+    for (pan, file), liste in sorted(groupes.items(), key=lambda g: (g[0][0], g[0][1] != "rue")):
+        lignes.append(
+            f"  pan {pan}, {FILES_PIEDS[file]}, depuis son début : "
+            + ", ".join(
+                f"{_nombre(p['distance'])} m"
+                + (f" ({HABILLAGES_PIEDS[p['habillage']]})" if p.get("habillage") else "")
+                for p in sorted(liste, key=lambda p: p["distance"])
+            )
+        )
+    if pieds.get("liaisons"):
+        lignes.append("Pieds réunis par un même habillage (distances depuis le début du pan) :")
+        for liaison in pieds["liaisons"]:
+            ou = (
+                f"de la rue au bâtiment, à {_nombre(liaison['debut'])} m"
+                if liaison["cote"] == "travers"
+                else f"{FILES_PIEDS[liaison['cote']]}, de {_nombre(liaison['debut'])} à {_nombre(liaison['fin'])} m"
+            )
+            lignes.append(f"  pan {liaison['pan']}, {ou} : {HABILLAGES_PIEDS[liaison['habillage']]}")
+    return [*lignes, ""]
 
 
 def _taille(octets: int) -> str:
@@ -301,6 +351,7 @@ def texte_demande(ligne: EchafaudageDemande) -> str:
         f"Devis Urbanize : {_eur(devis_urbanize['ht'])} HT, {_eur(devis_urbanize['ttc'])} TTC ; "
         f"acompte {_eur(devis_urbanize['acompte_ttc'])} TTC",
         "",
+        *_resume_pieds(options.get("pieds")),
         *_resume_complements(ligne),
         "Échafaudage décrit (le découpage en travées est indicatif) :",
         *_resume_pans(ligne.toiles),
