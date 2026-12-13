@@ -10,7 +10,7 @@ HAUTEUR_MAX_M = 40.0
 TOILE_MIN_M = 0.5
 SEGMENTS_MAX = 60
 PROFONDEUR_MIN_M = 0.5
-PROFONDEUR_MAX_M = 2.0
+PROFONDEUR_MAX_M = 3.5
 # Les pieds ne sont proposés que sous une toile qui démarre assez haut.
 DEPART_PIEDS_M = 2.0
 PIEDS_MAX = 800
