@@ -16,9 +16,9 @@ from app.core.config import settings
 from app.services.google_sheets import SHEETS_API, GoogleSheetsError, _access_token, read_range, sheet_title
 from app.services.patio_sheets import PATIO_BUDGET_GID, PATIO_OFFRE_CLIENT_GID
 
-# Une ligne par patio, de la ligne 24 à la ligne 38.
-_PREMIERE_LIGNE_PATIO = 24
-_DERNIERE_LIGNE_PATIO = 38
+# Une ligne par patio, de la ligne 25 à la ligne 39.
+_PREMIERE_LIGNE_PATIO = 25
+_DERNIERE_LIGNE_PATIO = 39
 
 
 def _titre(spreadsheet_id: str, gid: int) -> str:

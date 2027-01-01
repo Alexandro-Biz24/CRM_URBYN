@@ -238,6 +238,11 @@ class TotemFamilyOut(BaseModel):
     display_name: str
     description: str | None = None
     min_price: float
+    # Prix d'appel acquisition : colonne D (10 unités et plus) du plus petit modèle.
+    # En location : loyer mensuel du mois 13 et plus, le plus bas de la famille.
+    price_appel: float | None = None
+    # Location : loyer mensuel unitaire du plus petit modèle, du mois 1 au mois 13+.
+    loyers: list[float] | None = None
     currency: str = "EUR"
     product_count: int = 0
     min_dimensions_label: str | None = None
@@ -257,6 +262,12 @@ class TotemProductOut(BaseModel):
     product_name: str
     client_sku: str | None = None
     price: float
+    # Acquisition : colonnes B, C et D. price reste le prix < 5 unités.
+    price_lt5: float | None = None
+    price_5: float | None = None
+    price_10: float | None = None
+    price_appel: float | None = None
+    loyers: list[float] | None = None
     currency: str = "EUR"
     dimensions_label: str | None = None
     dimensions: ProductDimensionsOut = Field(default_factory=ProductDimensionsOut)
@@ -278,6 +289,11 @@ class TotemProductDetailOut(BaseModel):
     product_name: str
     client_sku: str | None = None
     price: float
+    price_lt5: float | None = None
+    price_5: float | None = None
+    price_10: float | None = None
+    price_appel: float | None = None
+    loyers: list[float] | None = None
     currency: str = "EUR"
     description: str | None = None
     dimensions_label: str | None = None

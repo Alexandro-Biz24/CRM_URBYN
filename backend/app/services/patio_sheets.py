@@ -28,10 +28,10 @@ COLONNE_PREMIER_PATIO = "B"
 # Durée du contrat de mise à disposition, en mois.
 CELLULE_DUREE_MOIS = "'Hypothèses'!B92"
 # Onglet de suivi : B5 société du compte, B6 code OPP- de l'opportunité.
-PATIO_SUIVI_SHEET_GID = 2046410821
-# Pièce jointe de l'étude : Offre client (A:E) puis Budget par patio (A:N, sans les lignes 1 à 3).
-PATIO_OFFRE_CLIENT_GID = 1457782168
-PATIO_BUDGET_GID = 652104351
+PATIO_SUIVI_SHEET_GID = 452033315
+# Pièce jointe de l'étude : Offre client (A:E) puis Budget par patio (A:N).
+PATIO_OFFRE_CLIENT_GID = 2035138581
+PATIO_BUDGET_GID = 158281443
 MAX_PATIOS_FEUILLE = 15
 
 

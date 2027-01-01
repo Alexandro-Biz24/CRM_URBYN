@@ -44,6 +44,8 @@ def price_estimate(body: EstimateRequest, db: Session = Depends(get_db)) -> dict
         quantity=body.quantity,
         cart=_lines(body.cart),
         ctx=_context(body.context),
+        grille=body.grille,
+        duree_mois=body.duree_mois,
     )
     db.commit()
     return result
