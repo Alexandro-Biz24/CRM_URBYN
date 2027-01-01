@@ -78,6 +78,13 @@ class Settings(BaseSettings):
     PATIO_RESULTATS_SPREADSHEET_ID: str = ""
     PATIO_RESULTATS_SHEET_GID: int = 0
 
+    # Grille d'achat des totems (une feuille : acquisition, mise à disposition, location).
+    TOTEM_TARIF_SPREADSHEET_ID: str = "1CyO0jqkyAJZCae0TUlkAa_veu6eEbc-O22Gy47abuxs"
+    TOTEM_TARIF_SHEET_GID: int = 891815589
+
+    # Chiffrage toile sur échafaudage. Onglets Chiffrage et Conseil Urbanize.
+    ECHAFAUDAGE_SPREADSHEET_ID: str = "13t5GB_rphed3bEsjlFWOJ2-WJNN0kUVVjLW-WsAkdx8"
+
     @property
     def admin_id(self) -> str:
         return self.ADMIN_ID.strip()

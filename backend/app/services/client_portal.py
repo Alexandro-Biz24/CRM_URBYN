@@ -11,6 +11,8 @@ from app.repositories import cart_repo
 from app.repositories import client_portal_repo as buyer_repo
 from app.repositories import product_price_repo, supplier_portal_repo as repo
 from app.services import buyer_shipping
+from app.services.google_sheets import GoogleSheetsError
+from app.services.totem_tarif_sheet import TarifAchat, cle_produit, lire_tarifs_achat
 from app.schemas.client_portal import (
     MASSIF_OFFER_DEFAULT,
     MASSIF_ROOT_DEFAULT,
@@ -1906,6 +1908,28 @@ def _cheapest_product_meta(
     return (min_price or 0.0), currency, description, len(products), min_dimensions_label
 
 
+def _tarifs_achat() -> dict[str, TarifAchat]:
+    try:
+        return lire_tarifs_achat()
+    except GoogleSheetsError as exc:
+        raise ClientPortalError("sheets", exc.message) from exc
+
+
+def _poser_tarif_achat(produit, famille: str, tarifs: dict[str, TarifAchat]):
+    """Remplace le prix catalogue par la feuille. None si le produit n'y est pas."""
+    cle = cle_produit(famille, produit.product_name)
+    tarif = tarifs.get(cle) if cle else None
+    if tarif is None:
+        return None
+    produit.price = tarif.lt5
+    produit.price_lt5 = tarif.lt5
+    produit.price_5 = tarif.mid
+    produit.price_10 = tarif.ge10
+    produit.price_appel = tarif.ge10
+    produit.loyers = list(tarif.loyers)
+    return produit
+
+
 def list_totem_families(
     db: Session,
     *,
@@ -1924,6 +1948,8 @@ def list_totem_families(
             "not_found",
             f"Catalogue racine « {root_name} » introuvable.",
         )
+    if _norm_offer(offer) == "location":
+        return _familles_location_feuille(db, root_name=root_name)
 
     families: list[TotemFamilyOut] = []
     seen_family_ids: set[int] = set()
@@ -2033,6 +2059,8 @@ def list_totem_families(
             )
 
     families.sort(key=lambda f: f.display_name.casefold())
+    if _norm_offer(offer) in {"acquisition", "aquisition", "achat"}:
+        families = _familles_achat_feuille(db, families)
     return TotemFamiliesResponse(
         root_id=root.id,
         root_name=root.name or root_name,
@@ -2051,6 +2079,8 @@ def list_totem_family_products(
     family = repo.get_catalog(db, family_catalog_id)
     if family is None or not family.is_active:
         raise ClientPortalError("not_found", "Famille totem introuvable.")
+    if _norm_offer(offer) == "location":
+        return _produits_location_feuille(db, family)
 
     leaf = _find_child_by_offer(db, family.id, offer)
     if leaf is None:
@@ -2104,6 +2134,8 @@ def list_totem_family_products(
         )
 
     products.sort(key=lambda p: (p.price, p.product_name.casefold()))
+    if _norm_offer(offer) in {"acquisition", "aquisition", "achat"}:
+        products = _produits_achat_feuille(family.name or "", products)
     return TotemProductsResponse(
         family_catalog_id=family.id,
         leaf_catalog_id=leaf.id,
@@ -2146,7 +2178,7 @@ def get_totem_product_detail(db: Session, product_id: int) -> TotemProductDetail
     company = db.get(Company, product.company_tva_intra_com)
     origin_zip, origin_city, origin_address_id = resolve_product_origin_zip(db, product)
 
-    return TotemProductDetailOut(
+    detail = TotemProductDetailOut(
         product_id=product.id,
         product_name=product.product_name,
         client_sku=product.client_sku,
@@ -2167,4 +2199,92 @@ def get_totem_product_detail(db: Session, product_id: int) -> TotemProductDetail
         company_zip=origin_zip,
         company_city=origin_city,
         origin_address_id=origin_address_id,
+    )
+    pose = _poser_tarif_achat(detail, "", _tarifs_achat())
+    return pose or detail
+
+
+def _produits_achat_feuille(famille: str, products: list) -> list:
+    tarifs = _tarifs_achat()
+    gardes = []
+    for produit in products:
+        pose = _poser_tarif_achat(produit, famille, tarifs)
+        if pose is not None:
+            gardes.append(pose)
+    gardes.sort(key=lambda p: (p.price, p.product_name.casefold()))
+    return gardes
+
+
+def _familles_achat_feuille(db: Session, families: list) -> list:
+    """Ne garde que les familles de la feuille, au prix d'appel de la colonne D."""
+    gardes = []
+    for family in families:
+        try:
+            produits = list_totem_family_products(
+                db, family_catalog_id=family.family_catalog_id, offer="Acquisition"
+            ).products
+        except ClientPortalError:
+            continue
+        if not produits:
+            continue
+        appel = min(p.price_appel for p in produits if p.price_appel is not None)
+        reference = min(p.price for p in produits)
+        plus_petit = min(produits, key=lambda p: p.price)
+        family.min_price = reference
+        family.price_appel = appel
+        family.product_count = len(produits)
+        family.min_dimensions_label = plus_petit.dimensions_label
+        family.description = _short_text(family.description) or (
+            f"{len(produits)} format(s)"
+        )
+        gardes.append(family)
+    gardes.sort(key=lambda f: f.display_name.casefold())
+    return gardes
+
+
+def _produits_location_feuille(db: Session, family) -> TotemProductsResponse:
+    """Mêmes totems que l'achat, au loyer mensuel de la feuille."""
+    achat = list_totem_family_products(
+        db, family_catalog_id=family.id, offer="Acquisition"
+    )
+    for produit in achat.products:
+        if produit.loyers:
+            produit.price = produit.loyers[0]
+            produit.price_appel = produit.loyers[-1]
+    return TotemProductsResponse(
+        family_catalog_id=achat.family_catalog_id,
+        leaf_catalog_id=achat.leaf_catalog_id,
+        family_name=achat.family_name,
+        offer="Location",
+        count=len(achat.products),
+        products=achat.products,
+    )
+
+
+def _familles_location_feuille(db: Session, *, root_name: str) -> TotemFamiliesResponse:
+    """Quatre familles de la feuille. Le vecteur loyers est celui du plus petit loyer, mois par mois."""
+    achat = list_totem_families(db, offer="Acquisition", root_name=root_name)
+    families = []
+    for family in achat.families:
+        produits = list_totem_family_products(
+            db, family_catalog_id=family.family_catalog_id, offer="Location"
+        ).products
+        vecteurs = [p.loyers for p in produits if p.loyers]
+        if not vecteurs:
+            continue
+        mois = [
+            min(vecteur[index] for vecteur in vecteurs)
+            for index in range(len(vecteurs[0]))
+        ]
+        family.min_price = mois[0]
+        family.price_appel = mois[-1]
+        family.loyers = mois
+        family.product_count = len(produits)
+        families.append(family)
+    return TotemFamiliesResponse(
+        root_id=achat.root_id,
+        root_name=achat.root_name,
+        offer="Location",
+        count=len(families),
+        families=families,
     )

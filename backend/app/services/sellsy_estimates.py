@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import html
 import json
 import logging
 import re
@@ -24,6 +25,8 @@ from app.services.email_sender import EmailDeliveryError, send_html_email
 from app.services.entreprise_search import search_french_companies
 
 logger = logging.getLogger(__name__)
+
+EMAIL_INTERNE_TOTEM = "stephane.rein@urbanize.site"
 
 _TOKEN = ""
 _TOKEN_UNTIL = 0.0
@@ -674,7 +677,6 @@ def _payment_footer() -> dict[str, Any]:
         "vat_mode": "collection",
         "deposit": {"type": "percent", "value": "50.00"},
         "company_reference": "",
-        "bank_account_id": 267590,
     }
     try:
         methods = _api("GET", "/payments/methods?limit=100")
@@ -696,13 +698,6 @@ def _payment_footer() -> dict[str, Any]:
                 break
     except SellsyError as exc:
         logger.warning("Conditions de règlement Sellsy : %s", exc)
-    try:
-        banks = _api("GET", "/bank-accounts?limit=20")
-        rows = banks.get("data") or []
-        if rows:
-            footer["bank_account_id"] = int(rows[0]["id"])
-    except SellsyError as exc:
-        logger.warning("Compte bancaire Sellsy : le devis reprend le compte déjà utilisé. %s", exc)
     return footer
 
 
@@ -778,6 +773,10 @@ def issue_estimate(
     install_rows: list[tuple[str, float]],
     shipping_ht: float = 0,
     discount_ht: float = 0,
+    catalogue: bool = True,
+    modele_id: int | None = None,
+    rows_pretes: list[dict[str, Any]] | None = None,
+    dossier: str | None = None,
 ) -> dict[str, Any]:
     """Devis lié au prospect et à l'opportunité déjà créés, puis envoi de l'email."""
     if not settings.SELLSY_CLIENT_ID.strip() or not settings.SELLSY_CLIENT_SECRET.strip():
@@ -789,14 +788,18 @@ def issue_estimate(
     tax_id = _tax_id()
     rows: list[dict] = [{"type": "comment", "text": intro[:4000]}]
     material: list[dict] = []
-    for row in product_rows:
+    if rows_pretes is not None:
+        rows = list(rows_pretes)
+        if not rows:
+            raise SellsyError("Le devis n'a aucune ligne.")
+    for row in [] if rows_pretes is not None else product_rows:
         raw_label = str(row["label"])
-        label = _urbyn(raw_label, 250)
+        label = _urbyn(raw_label, 250) if catalogue else raw_label[:250]
         qty = float(row["quantity"])
         unit = float(row["unit_ht"])
         description = str(row.get("description") or raw_label)[:2000]
-        sku = _urbyn((row.get("sku") or raw_label).strip(), 250)
-        linked = _item_id(sku, label, unit)
+        sku = _urbyn((row.get("sku") or raw_label).strip(), 250) if catalogue else ""
+        linked = _item_id(sku, label, unit) if catalogue and sku else None
         if linked:
             item_id, item_type = linked
             material.append(_catalog_row(item_id, item_type, sku, qty, unit, description, tax_id))
@@ -817,21 +820,22 @@ def issue_estimate(
         rows.append({"type": "title", "text": "II/ SERVICE"})
         rows.extend(installation)
         rows.append({"type": "sub-total"})
-    if shipping_ht > 0:
+    if rows_pretes is None and shipping_ht > 0:
         rows.append({"type": "title", "text": "III/ LIVRAISON"})
         rows.append(_shipping_row(shipping_ht, tax_id))
         rows.append({"type": "sub-total"})
-    rows.append(
-        {
-            "type": "comment",
-            "text": (
-                f"Sous-total matériel : {_euro(material_ht)}\n"
-                f"Sous-total service : {_euro(service_ht)}\n"
-                f"Frais de port : {_euro(shipping_ht)}"
-            ),
-        }
-    )
-    if len(rows) == 2:
+    if rows_pretes is None:
+        rows.append(
+            {
+                "type": "comment",
+                "text": (
+                    f"Sous-total matériel : {_euro(material_ht)}\n"
+                    f"Sous-total service : {_euro(service_ht)}\n"
+                    f"Frais de port : {_euro(shipping_ht)}"
+                ),
+            }
+        )
+    if rows_pretes is None and len(rows) == 2:
         raise SellsyError("Le devis n'a aucune ligne.")
 
     payload: dict[str, Any] = {
@@ -858,7 +862,7 @@ def issue_estimate(
             "show_vat_number": True,
             "show_company_reference": False,
             "show_delivery_address": False,
-            "show_bank_account": True,
+            "show_bank_account": False,
             "show_payment_methods": True,
             "show_payment_terms": True,
         }
@@ -866,7 +870,7 @@ def issue_estimate(
     if discount_ht > 0:
         payload["discount"] = {"type": "amount", "value": _money(discount_ht)}
 
-    created = _create_estimate(payload)
+    created = _creer_depuis_modele(modele_id, payload) if modele_id else _create_estimate(payload)
     estimate_id = int(created["id"])
     number = str(created.get("number") or "")
     pdf_link = str(created.get("pdf_link") or "")
@@ -899,6 +903,7 @@ def issue_estimate(
         pay_url=str(public_link or ""),
         signature_url=signature_url,
         signature_started=signature_started,
+        dossier=dossier,
     )
     if email_sent:
         try:
@@ -975,6 +980,108 @@ def _create_estimate(payload: dict[str, Any]) -> dict:
     return _api("POST", "/estimates", payload)
 
 
+def _message_droit_modeles() -> str:
+    return (
+        "L'accès API Sellsy (Urbanize_Devis) ne peut pas lire les modèles de devis. "
+        "Ajoutez le droit models.read, puis relancez « Recevoir mon devis ». "
+        "Les modèles attendus sont « C1-Totem » et « C1-Totem location »."
+    )
+
+
+def _id_modele(nom: str) -> int:
+    """Identifiant du modèle de devis Sellsy, repéré par son nom exact."""
+    voulu = _fold(nom)
+    erreur: SellsyError | None = None
+    try:
+        trouve = _api("POST", "/documents/models/search?limit=100", {"filters": {"name": nom}})
+    except SellsyError as exc:
+        if exc.status == 403 and "models.read" in str(exc):
+            raise SellsyError(_message_droit_modeles(), 403) from exc
+        trouve = None
+        erreur = exc
+    else:
+        for row in trouve.get("data") or []:
+            libelle = str(row.get("number") or row.get("name") or "")
+            if isinstance(row, dict) and _fold(libelle) == voulu and row.get("id"):
+                return int(row["id"])
+    try:
+        for row in _list_pages("/documents/models"):
+            if not row.get("id"):
+                continue
+            libelle = str(row.get("number") or row.get("name") or "")
+            if not libelle:
+                fiche = _api("GET", f"/documents/models/{int(row['id'])}")
+                libelle = str(fiche.get("number") or fiche.get("name") or "")
+            if _fold(libelle) == voulu:
+                return int(row["id"])
+    except SellsyError as exc:
+        if exc.status == 403 and "models.read" in str(exc):
+            raise SellsyError(_message_droit_modeles(), 403) from exc
+        if erreur is not None:
+            raise erreur
+        raise
+    raise SellsyError(f"Le modèle de devis « {nom} » est introuvable dans Sellsy.")
+
+
+_CHAMPS_DEVIS_LECTURE = {
+    "id",
+    "number",
+    "amounts",
+    "taxes",
+    "pdf_link",
+    "public_link",
+    "created",
+    "owner",
+    "status",
+    "file_id",
+    "fiscal_year_id",
+    "company_name",
+    "invoicing_address_id",
+    "delivery_address_id",
+    "issuer_address_id",
+    "check_label_id",
+    "payment_conditions_acceptance",
+    "parent",
+}
+
+
+def _convertir_modele(model_id: int, related: list) -> dict:
+    """Le modèle devient le corps d'un devis, sans encore l'enregistrer."""
+    essais: list[dict[str, Any]] = [
+        {"doctype": "estimate", "related": related, "refresh_rows_content": False},
+        {"doctype": "estimate", "related": related},
+    ]
+    if related:
+        essais.append({"doctype": "estimate", "related": related[0], "refresh_rows_content": False})
+    derniere: SellsyError | None = None
+    for corps in essais:
+        try:
+            resultat = _api("POST", f"/documents/models/{model_id}/convert", corps)
+        except SellsyError as exc:
+            if exc.status == 403 and "models.read" in str(exc):
+                raise SellsyError(_message_droit_modeles(), 403) from exc
+            derniere = exc
+            continue
+        if isinstance(resultat, dict):
+            return resultat
+    raise derniere or SellsyError("Le modèle Sellsy n'a pas pu être converti en devis.")
+
+
+def _creer_depuis_modele(model_id: int, payload: dict[str, Any]) -> dict:
+    """Crée le devis à partir du modèle, puis remplace les lignes par le chiffrage Urbyn."""
+    converti = _convertir_modele(model_id, list(payload.get("related") or []))
+    if converti.get("id") and converti.get("number"):
+        return _api("PUT", f"/estimates/{int(converti['id'])}", payload)
+    fusion = {cle: valeur for cle, valeur in converti.items() if cle not in _CHAMPS_DEVIS_LECTURE}
+    # Le modèle converti porte parent=model.<id> : Sellsy refuse ce parent sur le devis du client.
+    fusion.pop("parent", None)
+    fusion.pop("bank_account_id", None)
+    fusion.update(payload)
+    fusion.pop("parent", None)
+    fusion.pop("bank_account_id", None)
+    return _create_estimate(fusion)
+
+
 def _enable_signature(
     estimate_id: int,
     *,
@@ -1026,9 +1133,10 @@ def _send_estimate_email(
     pay_url: str,
     signature_url: str | None,
     signature_started: bool,
+    dossier: str | None = None,
 ) -> tuple[bool, str | None, str]:
     greeting = first_name.strip() or "Bonjour"
-    label = number or str(estimate_id)
+    label = (dossier or "").strip() or number or str(estimate_id)
     filename = f"devis-{label}.pdf"
     pay_text = f"Payer le devis : {pay_url}\n" if pay_url else ""
     if signature_url:
@@ -1431,15 +1539,22 @@ def _move_to_devis_froid(opportunity_id: int) -> None:
         logger.warning("Étape opportunité %s non passée en devis froid : %s", opportunity_id, exc)
 
 
-def _bind_estimate(opportunity_id: int, estimate_id: int, number: str, order_id: int) -> None:
+def _bind_estimate(
+    opportunity_id: int,
+    estimate_id: int,
+    number: str,
+    order_id: int | None = None,
+    note: str | None = None,
+) -> None:
     """Le devis devient le document principal de l'opportunité."""
+    text = note if note is not None else f"Demande Urbyn n°{order_id}. Devis {number}."
     try:
         _api(
             "PATCH",
             f"/opportunities/{opportunity_id}",
             {
                 "main_doc_id": estimate_id,
-                "note": f"Demande Urbyn n°{order_id}. Devis {number}.",
+                "note": text[:5000],
             },
         )
     except SellsyError as exc:
@@ -1620,6 +1735,686 @@ def creer_opportunite_patio(
         "company_name": _real_company_name(company.company_name),
         "message": " ".join(warnings),
     }
+
+
+def _lignes_devis_totem(
+    *,
+    mode: str,
+    produit: str,
+    quantite: int,
+    mois: int | None,
+    loyer_mensuel_ht: float | None,
+    debut: str | None,
+    fin: str | None,
+    lignes: list[dict[str, Any]],
+) -> list[dict[str, Any]]:
+    """Lignes du devis. La location facture le loyer mensuel × les mois × le nombre de totems."""
+    pretes = [dict(row) for row in lignes]
+    for row in pretes:
+        row["sku"] = ""
+    if mode != "location":
+        return pretes
+    if mois is None or mois < 1 or loyer_mensuel_ht is None:
+        raise SellsyError("La durée et le loyer mensuel sont nécessaires pour le devis de location.")
+    unite = float((Decimal(str(loyer_mensuel_ht)) * Decimal(mois)).quantize(Decimal("0.01")))
+    if debut and fin:
+        periode = f"Location du {debut} au {fin} ({mois} mois). "
+    else:
+        periode = f"Location de {mois} mois. "
+    detail = (
+        f"{periode}Loyer mensuel unitaire {_euro(float(loyer_mensuel_ht))} HT "
+        f"× {quantite} totem{'s' if quantite > 1 else ''}."
+    )
+    indice = next(
+        (i for i, row in enumerate(pretes) if _fold(str(row.get("label") or "")) == _fold(produit)),
+        0,
+    )
+    pretes[indice]["label"] = produit
+    pretes[indice]["quantity"] = quantite
+    pretes[indice]["unit_ht"] = unite
+    pretes[indice]["description"] = detail[:2000]
+    return pretes
+
+
+def _creer_opportunite_totem(
+    *,
+    company: Company,
+    company_id: int,
+    contact_id: int | None,
+    adresse: dict,
+    mode: str,
+    quantite: int,
+    mois: int | None,
+    total_ht: float,
+) -> dict[str, Any]:
+    """Opportunité totem ouverte sur le prospect, avant le devis."""
+    zone = _zone_code(adresse.get("country"), adresse.get("postalCode"))
+    client = _name_token(_real_company_name(company.company_name)) or "CLIENT"
+    city = _name_token(str(adresse.get("city") or "")) or "VILLE"
+    name = f"{zone}-{client}-{city}-TOTEM-{date.today().strftime('%Y%m')}"[:250]
+    formule = "Location" if mode == "location" else "Achat"
+    formule_note = "Location" if mode == "location" else "Acquisition"
+
+    pipelines = _list_pages("/opportunities/pipelines")
+    pipeline = next((row for row in pipelines if _fold(str(row.get("name") or "")).startswith("commercial")), None)
+    if pipeline is None:
+        raise SellsyError("Pipeline Commercial introuvable dans Sellsy.")
+    steps = _list_pages(f"/opportunities/pipelines/{int(pipeline['id'])}/steps")
+    step = next(
+        (
+            row
+            for row in steps
+            if "qualif" in _fold(str(row.get("name") or ""))
+            and str(row.get("name") or "").strip()[:1] == "2"
+        ),
+        None,
+    )
+    if step is None:
+        step = next((row for row in steps if "qualif" in _fold(str(row.get("name") or ""))), None)
+    if step is None:
+        raise SellsyError("Étape « 2- qualifié » introuvable dans le pipeline Commercial.")
+
+    source_id = None
+    for row in _list_pages("/opportunities/sources"):
+        if _fold(str(row.get("name") or "")) == "urbyn":
+            source_id = int(row["id"])
+            break
+
+    staff_id = None
+    try:
+        for row in _list_pages("/staffs"):
+            first = _fold(str(row.get("first_name") or row.get("firstname") or ""))
+            last = _fold(str(row.get("last_name") or row.get("lastname") or ""))
+            if last == "rein" and first.startswith("stephane"):
+                staff_id = int(row["id"])
+                break
+    except SellsyError as exc:
+        logger.warning("Collaborateur Sellsy illisible : %s", exc)
+
+    if mode == "location" and mois:
+        objet = f"Location de {quantite} totem(s) pendant {mois} mois. Formule {formule_note}."
+    else:
+        objet = f"Acquisition de {quantite} totem(s). Formule {formule_note}."
+    livraison = _delivery_note(adresse)
+    note = f"{objet}\n{livraison}".strip()
+
+    related: list[dict[str, Any]] = [{"type": "company", "id": company_id}]
+    if contact_id:
+        related.append({"type": "contact", "id": contact_id})
+    payload: dict[str, Any] = {
+        "name": name,
+        "status": "open",
+        "pipeline": int(pipeline["id"]),
+        "step": int(step["id"]),
+        "amount": _money(total_ht),
+        "due_date": (date.today() + timedelta(days=21)).isoformat(),
+        "related": related,
+        "note": note[:5000],
+    }
+    if source_id:
+        payload["source"] = source_id
+    if staff_id:
+        payload["owner_id"] = staff_id
+        payload["assigned_staff_ids"] = [staff_id]
+
+    created = _api("POST", "/opportunities", payload)
+    opportunity_id = int(created["id"])
+    code = _code_opportunite(created if isinstance(created, dict) else {}, opportunity_id)
+    warnings: list[str] = []
+    if source_id is None:
+        warnings.append("La source Urbyn n'existe pas dans Sellsy.")
+    if staff_id is None:
+        warnings.append("Stéphane REIN n'a pas été trouvé parmi les collaborateurs.")
+    try:
+        fields = _api(
+            "POST",
+            "/custom-fields/search?limit=100",
+            {"filters": {"related_object": "opportunity"}},
+        )
+        values = _custom_values(list(fields.get("data") or []), ["Totem"], formule)
+        if values:
+            _api("PUT", f"/opportunities/{opportunity_id}/custom-fields", values)
+        else:
+            warnings.append("Les champs Solution, Service proposé et Formule n'ont pas été reconnus.")
+    except SellsyError as exc:
+        warnings.append(f"Champs personnalisés non enregistrés : {exc}")
+        logger.warning("Champs opportunité totem %s : %s", opportunity_id, exc)
+
+    return {
+        "id": opportunity_id,
+        "number": code,
+        "name": name,
+        "staff_id": staff_id,
+        "formule": formule_note,
+        "message": " ".join(warnings),
+    }
+
+
+_LIGNE_MODELE = (
+    "type",
+    "reference",
+    "description",
+    "text",
+    "quantity",
+    "unit_amount",
+    "tax_id",
+    "related",
+    "discount",
+    "is_optional",
+    "unit_id",
+)
+_FAMILLES_TOTEM = (
+    ("arty", 12782332),
+    ("caisson", 9491858),
+    ("liz", 6979721),
+    ("sign", 12782410),
+)
+_PRIX_LEST_HT = 85.0
+
+
+def _prix_lest_db(db: Session) -> float:
+    """Prix unitaire du lest 25 kg dans le catalogue Totem / Accessoire."""
+    try:
+        from app.services.client_portal import list_totem_ballasts
+
+        defaut = list_totem_ballasts(db).default_ballast
+        if defaut is not None and defaut.price and defaut.price > 0:
+            return float(defaut.price)
+    except Exception as exc:
+        logger.warning("Prix du lest en base indisponible : %s", exc)
+    return _PRIX_LEST_HT
+
+
+def _ligne_ecriture(row: dict[str, Any]) -> dict[str, Any]:
+    propre = {cle: row[cle] for cle in _LIGNE_MODELE if cle in row and row[cle] is not None}
+    if "quantity" in propre:
+        propre["quantity"] = _money(propre["quantity"])
+    if "unit_amount" in propre:
+        propre["unit_amount"] = _money(propre["unit_amount"])
+    return propre
+
+
+def _declinaison_totem(produit: str) -> dict[str, Any] | None:
+    """Retrouve la déclinaison Sellsy du totem choisi, sans lire un prix catalogue."""
+    nom = _fold(produit)
+    famille = next((item_id for cle, item_id in _FAMILLES_TOTEM if cle in nom), None)
+    if famille is None:
+        return None
+    taille = next((part for part in ("200", "160", "120", "80") if part in nom), None)
+    try:
+        declinaisons = _api("GET", f"/items/{famille}/declinations?limit=100")
+    except SellsyError as exc:
+        logger.warning("Déclinaisons totem Sellsy %s : %s", famille, exc)
+        return {"id": famille, "type": "product", "declination_id": None, "reference": ""}
+    choisie = None
+    for row in declinaisons.get("data") or []:
+        reference = str(row.get("reference") or "")
+        libelle = _fold(str(row.get("name") or ""))
+        if "liz" in nom and reference == "TOT-LIZ-60-1000-A":
+            choisie = row
+            break
+        if taille and taille in libelle and ("sign" in nom or taille in reference or taille in libelle):
+            choisie = row
+            break
+    if choisie is None and "sign" in nom:
+        return {"id": famille, "type": "product", "declination_id": None, "reference": "TOT-SIGN"}
+    if choisie is None:
+        return None
+    return {
+        "id": famille,
+        "type": "product",
+        "declination_id": int(choisie["id"]),
+        "reference": str(choisie.get("reference") or ""),
+        "name": str(choisie.get("name") or produit),
+    }
+
+
+def _remplir_note_totem(
+    note_modele: str,
+    *,
+    adresse: dict,
+    contact: str,
+    telephone: str | None,
+    debut: str | None,
+    fin: str | None,
+) -> str:
+    lieu = _delivery_text(adresse) or "à préciser"
+    texte = note_modele or ""
+    texte = texte.replace("date à parfaire", "")
+    if debut:
+        texte = texte.replace(
+            "Date prévisionnelle de démarrage de l'événement</u> :",
+            f"Date prévisionnelle de démarrage de l'événement</u> : {debut}",
+        )
+    if fin:
+        texte = texte.replace(
+            "Date prévisionnelle de fin de l'événement</u> :",
+            f"Date prévisionnelle de fin de l'événement</u> : {fin}",
+        )
+    texte = texte.replace("Lieu de livraison / d'intervention</u>:", f"Lieu de livraison / d'intervention</u> : {lieu}")
+    texte = texte.replace("Lieu d'intervention</u>:", f"Lieu d'intervention</u> : {lieu}")
+    if contact:
+        texte = texte.replace("Contact</u>:", f"Contact</u> : {contact}")
+        texte = texte.replace("Contact sur place</u>:", f"Contact sur place</u> : {contact}")
+    if telephone:
+        texte = texte.replace("Tel:", f"Tel: {telephone}")
+    instructions = str(adresse.get("specialInstructions") or "").strip()
+    if instructions:
+        texte += f"<br /><u>Instructions de livraison</u> : {instructions}"
+    return texte[:4000]
+
+
+def _lignes_depuis_modele(
+    modele_id: int,
+    *,
+    mode: str,
+    produit: str,
+    description: str,
+    quantite: int,
+    prix_unitaire_ht: float,
+    mois: int | None,
+    jours: int | None,
+    panneaux: bool,
+    panneaux_quantite: int,
+    panneaux_unitaire_ht: float,
+    panneau_format: str,
+    installation_ht: float,
+    livraison_ht: float,
+    conformite: bool,
+    lests_quantite: int,
+    lests_unitaire_ht: float,
+    assurance_ht: float,
+    valeur_marchande_ht: float,
+) -> list[dict[str, Any]]:
+    """Part des lignes du modèle et n'y remplace que le produit, les quantités et les montants."""
+    modele = _api("GET", f"/documents/models/{modele_id}")
+    source = list(modele.get("rows") or [])
+    catalogue = _declinaison_totem(produit)
+    aujourd_hui = _french_date(date.today())
+    lignes: list[dict[str, Any]] = []
+    produit_pose = False
+    panneau_pose = False
+
+    for row in source:
+        kind = str(row.get("type") or "")
+        reference = str(row.get("reference") or "")
+        if kind == "comment":
+            texte = str(row.get("text") or "")
+            texte = texte.replace("JJ MM 2026", aujourd_hui).replace("DD MM 2026", aujourd_hui)
+            lignes.append({"type": "comment", "text": texte[:4000]})
+            continue
+        if kind == "sub-total":
+            lignes.append({"type": "sub-total"})
+            continue
+        if kind == "shipping":
+            propre = _ligne_ecriture(row)
+            propre["quantity"] = "1.00"
+            propre["unit_amount"] = _money(livraison_ht)
+            lignes.append(propre)
+            continue
+        if reference.startswith("TOT-"):
+            if produit_pose:
+                continue
+            propre = _ligne_ecriture(row)
+            propre["quantity"] = _money(quantite)
+            propre["unit_amount"] = _money(prix_unitaire_ht)
+            if catalogue:
+                propre["type"] = "catalog"
+                propre["related"] = {
+                    "id": catalogue["id"],
+                    "type": "product",
+                    "declination_id": catalogue.get("declination_id"),
+                }
+                if catalogue.get("reference"):
+                    propre["reference"] = catalogue["reference"][:250]
+            if description and _fold(produit) not in _fold(str(row.get("description") or "")):
+                corps = description
+            elif mode == "location" and mois:
+                base = str(propre.get("description") or description or produit)
+                corps = (
+                    f"{base}<br />Location de {mois} mois. "
+                    f"Loyer cumulé : {_euro(prix_unitaire_ht)} HT par totem."
+                )
+            else:
+                corps = str(propre.get("description") or description or "")
+            titre = html.escape(produit.strip())
+            propre["description"] = (
+                f"<strong>{titre}</strong>"
+                + (f"<br />{corps}" if corps.strip() else "")
+            )[:2000]
+            lignes.append(propre)
+            produit_pose = True
+            continue
+        if reference == "LEST-25":
+            if not conformite or lests_quantite <= 0:
+                continue
+            propre = _ligne_ecriture(row)
+            propre["quantity"] = _money(lests_quantite)
+            propre["unit_amount"] = _money(lests_unitaire_ht)
+            propre["description"] = (
+                "<strong>Mise en conformité sécurité</strong><br />"
+                f"{lests_quantite} lests de 25 kg pour {produit}"
+            )
+            lignes.append(propre)
+            continue
+        if reference.startswith("SUP-DIB"):
+            if not panneaux or panneau_pose:
+                continue
+            propre = _ligne_ecriture(row)
+            propre["quantity"] = _money(panneaux_quantite)
+            propre["unit_amount"] = _money(panneaux_unitaire_ht)
+            propre["description"] = (
+                f"<strong>Panneaux pour {produit}</strong><br />"
+                "Dibond 3mm imprimé anti-UV<br />"
+                f"Nombre de panneaux : {panneaux_quantite}<br />"
+                f"Dimensions : {panneau_format or 'selon modèle'}<br />"
+                "Impression HD 1400 dpi<br />"
+                "<strong>Empreinte carbone: 10,38 kgCO2e / m2</strong>"
+            )
+            lignes.append(propre)
+            panneau_pose = True
+            continue
+        if reference == "P-04B":
+            if installation_ht <= 0:
+                continue
+            propre = _ligne_ecriture(row)
+            propre["quantity"] = "1.00"
+            propre["unit_amount"] = _money(installation_ht)
+            propre["is_optional"] = False
+            lignes.append(propre)
+            continue
+        if reference == "LOC-MAD":
+            continue
+        if reference == "ASS-TIERS":
+            propre = _ligne_ecriture(row)
+            propre["quantity"] = "1.00"
+            propre["unit_amount"] = _money(assurance_ht)
+            propre["description"] = (
+                "<strong>Assurance détérioration</strong><br />"
+                f"Nb d'unités : {quantite}<br />"
+                f"Durée : {mois or '—'} mois<br />"
+                f"Valeur marchandise : {_euro(valeur_marchande_ht)}<br />"
+                "Taux : 0,12 % de la valeur marchande<br />"
+                "Cette couverture ne prend pas en compte le vol du matériel."
+            )
+            lignes.append(propre)
+            continue
+        lignes.append(_ligne_ecriture(row))
+
+    if not produit_pose:
+        raise SellsyError("Le modèle de devis ne contient aucune ligne de totem à remplacer.")
+    if conformite and lests_quantite > 0 and not any(str(row.get("reference") or "") == "LEST-25" for row in lignes):
+        lest = {
+            "type": "catalog",
+            "related": {"id": 6980048, "type": "product"},
+            "reference": "LEST-25",
+            "description": (
+                "<strong>Mise en conformité sécurité</strong><br />"
+                f"{lests_quantite} lests de 25 kg pour {produit}"
+            ),
+            "quantity": _money(lests_quantite),
+            "unit_amount": _money(lests_unitaire_ht),
+            "tax_id": _tax_id(),
+        }
+        index = next((i for i, row in enumerate(lignes) if row.get("type") == "shipping"), len(lignes))
+        lignes.insert(index, lest)
+    return lignes
+
+
+def emettre_devis_totem(
+    db: Session,
+    *,
+    user_id: int,
+    first_name: str,
+    last_name: str,
+    email: str,
+    phone: str | None,
+    title: str | None,
+    mode: str,
+    produit: str,
+    quantite: int,
+    mois: int | None,
+    loyer_mensuel_ht: float | None,
+    debut: str | None,
+    fin: str | None,
+    description: str,
+    prix_unitaire_ht: float,
+    jours: int | None,
+    panneaux: bool,
+    panneaux_quantite: int,
+    panneaux_unitaire_ht: float,
+    panneau_format: str,
+    installation_ht: float,
+    livraison_ht: float,
+    conformite: bool,
+    lests_quantite: int,
+    assurance_ht: float,
+    valeur_marchande_ht: float,
+    adresse: dict,
+) -> dict[str, Any]:
+    """Prospect, opportunité, devis rempli depuis le modèle C1-Totem, puis envoi."""
+    if not settings.SELLSY_CLIENT_ID.strip() or not settings.SELLSY_CLIENT_SECRET.strip():
+        raise SellsyError("Sellsy n'est pas configuré.")
+
+    nom_modele = "C1-Totem location" if mode == "location" else "C1-Totem"
+    # Le modèle est résolu avant toute création : un droit manquant ne laisse pas d'opportunité orpheline.
+    modele_id = _id_modele(nom_modele)
+    if mode == "location":
+        if mois is None or mois < 1 or loyer_mensuel_ht is None:
+            raise SellsyError("La durée et le loyer mensuel sont nécessaires pour le devis de location.")
+        prix_unitaire_ht = float((Decimal(str(loyer_mensuel_ht)) * Decimal(mois)).quantize(Decimal("0.01")))
+    prix_lest = _prix_lest_db(db)
+    rows_pretes = _lignes_depuis_modele(
+        modele_id,
+        mode=mode,
+        produit=produit,
+        description=description,
+        quantite=quantite,
+        prix_unitaire_ht=prix_unitaire_ht,
+        mois=mois,
+        jours=jours,
+        panneaux=panneaux,
+        panneaux_quantite=panneaux_quantite,
+        panneaux_unitaire_ht=panneaux_unitaire_ht,
+        panneau_format=panneau_format,
+        installation_ht=installation_ht,
+        livraison_ht=livraison_ht,
+        conformite=conformite,
+        lests_quantite=lests_quantite,
+        lests_unitaire_ht=prix_lest,
+        assurance_ht=assurance_ht if mode == "location" else 0,
+        valeur_marchande_ht=valeur_marchande_ht,
+    )
+    port_ht = round(livraison_ht, 2) if livraison_ht > 0 else 0.0
+    if mode == "location" and port_ht > 0:
+        port_ht = round(port_ht * 2, 2)
+    total_ht = round(
+        prix_unitaire_ht * quantite
+        + (panneaux_unitaire_ht * panneaux_quantite if panneaux else 0)
+        + (installation_ht if installation_ht > 0 else 0)
+        + port_ht
+        + (prix_lest * lests_quantite if conformite else 0)
+        + (assurance_ht if mode == "location" else 0),
+        2,
+    )
+
+    company = db.scalars(
+        select(Company)
+        .join(CompanyUser, CompanyUser.company_tva_intra_com == Company.tva_intra_com)
+        .where(CompanyUser.user_id == user_id)
+        .options(selectinload(Company.addresses))
+        .order_by(CompanyUser.id.desc())
+    ).first()
+    if company is None:
+        raise SellsyError("Aucune entreprise n'est rattachée à ce compte.")
+
+    company_id = _find_or_create_prospect(company)
+    contact_id = _ensure_main_contact(
+        company_id,
+        first_name=first_name,
+        last_name=last_name,
+        email=email,
+        phone=phone,
+        title=title,
+    )
+    _ensure_company_address(company_id, company, adresse)
+
+    opportunity = _creer_opportunite_totem(
+        company=company,
+        company_id=company_id,
+        contact_id=contact_id,
+        adresse=adresse,
+        mode=mode,
+        quantite=quantite,
+        mois=mois,
+        total_ht=total_ht,
+    )
+    modele = _api("GET", f"/documents/models/{modele_id}")
+    note = _remplir_note_totem(
+        str(modele.get("note") or ""),
+        adresse=adresse,
+        contact=f"{first_name} {last_name}".strip(),
+        telephone=phone,
+        debut=debut,
+        fin=fin,
+    )
+    try:
+        result = issue_estimate(
+            first_name=first_name,
+            last_name=last_name,
+            email=email,
+            phone=phone,
+            company_id=company_id,
+            contact_id=contact_id,
+            opportunity_id=int(opportunity["id"]),
+            staff_id=opportunity.get("staff_id"),
+            subject=_quote_subject(opportunity),
+            note=note,
+            intro="",
+            product_rows=[],
+            install_rows=[],
+            shipping_ht=0,
+            discount_ht=0,
+            catalogue=False,
+            modele_id=modele_id,
+            rows_pretes=rows_pretes,
+        )
+    except SellsyError as exc:
+        raise SellsyError(
+            f"Prospect et opportunité {opportunity.get('number')} créés. Devis non créé : {exc}"
+        ) from exc
+
+    if result.get("estimate_id"):
+        _bind_estimate(
+            int(opportunity["id"]),
+            int(result["estimate_id"]),
+            str(result.get("number") or ""),
+            note=f"Devis {result.get('number') or ''}.\n{_delivery_note(adresse)}",
+        )
+    avertissement = opportunity.get("message") or ""
+    if avertissement and result.get("message"):
+        result["message"] = f"{result['message']} {avertissement}".strip()
+    elif avertissement and result.get("email_sent"):
+        result["message"] = avertissement
+    result["opportunity"] = opportunity
+    if result.get("email_sent") and result.get("estimate_id"):
+        _notifier_opportunite_totem(
+            prospect=_real_company_name(company.company_name),
+            telephone=phone,
+            prospect_id=company_id,
+            opportunite_id=int(opportunity["id"]),
+            opportunite_numero=str(opportunity.get("number") or ""),
+            devis_id=int(result["estimate_id"]),
+            devis_numero=str(result.get("number") or ""),
+            pdf_link=str(result.get("pdf_link") or ""),
+        )
+    return result
+
+
+def _lien_sellsy(fiche: str, identifiant: int) -> str:
+    return f"https://www.sellsy.com/?_f={fiche}&id={identifiant}"
+
+
+def _notifier_opportunite_totem(
+    *,
+    prospect: str,
+    telephone: str | None,
+    prospect_id: int,
+    opportunite_id: int,
+    opportunite_numero: str,
+    devis_id: int,
+    devis_numero: str,
+    pdf_link: str,
+) -> None:
+    """Prévient Stéphane : prospect, opportunité, devis et PDF."""
+    lien_prospect = _lien_sellsy("third", prospect_id)
+    lien_opportunite = _lien_sellsy("opportunity", opportunite_id)
+    lien_devis = _lien_sellsy("estimate", devis_id)
+    tel = (telephone or "").strip()
+    tel_ligne = f"Téléphone : {tel}" if tel else "Téléphone : non renseigné"
+    texte = (
+        f"Nouvelle opportunité totem\n\n"
+        f"Prospect : {prospect}\n"
+        f"{tel_ligne}\n"
+        f"Identifiant prospect : {prospect_id}\n"
+        f"{lien_prospect}\n\n"
+        f"Opportunité : {opportunite_numero or opportunite_id}\n"
+        f"Identifiant opportunité : {opportunite_id}\n"
+        f"{lien_opportunite}\n\n"
+        f"Devis : {devis_numero or devis_id}\n"
+        f"Identifiant devis : {devis_id}\n"
+        f"{lien_devis}\n\n"
+        "Le devis est en pièce jointe.\n"
+    )
+    def ligne(libelle: str, valeur: str, identifiant: int, lien: str) -> str:
+        return (
+            "<tr>"
+            f"<td style=\"padding:12px 0;border-bottom:1px solid #ececec;color:#666;font-size:13px;width:140px;\">{html.escape(libelle)}</td>"
+            f"<td style=\"padding:12px 0;border-bottom:1px solid #ececec;color:#111;font-size:15px;\">"
+            f"<strong>{html.escape(valeur)}</strong>"
+            f"<span style=\"color:#666;\"> · id {identifiant}</span>"
+            f" · <a href=\"{html.escape(lien)}\" style=\"color:#111;font-weight:bold;\">Ouvrir dans Sellsy</a>"
+            "</td></tr>"
+        )
+
+    corps_html = f"""<!DOCTYPE html>
+<html lang="fr">
+<head><meta charset="utf-8"></head>
+<body style="margin:0;padding:0;background:#f4f4f4;font-family:Arial,Helvetica,sans-serif;">
+  <table width="100%" cellpadding="0" cellspacing="0" style="background:#f4f4f4;padding:28px 12px;">
+    <tr><td align="center">
+      <table width="100%" cellpadding="0" cellspacing="0" style="max-width:560px;background:#ffffff;border-radius:12px;padding:28px 28px 20px;">
+        <tr><td style="font-size:12px;letter-spacing:1px;color:#666;text-transform:uppercase;">Urbyn · Totem</td></tr>
+        <tr><td style="padding:8px 0 4px;font-size:22px;font-weight:bold;color:#111;">Nouvelle opportunité</td></tr>
+        <tr><td style="padding-bottom:16px;color:#444;font-size:15px;line-height:1.5;">
+          {html.escape(prospect)}<br>
+          {html.escape(tel_ligne)}
+        </td></tr>
+        <tr><td>
+          <table width="100%" cellpadding="0" cellspacing="0">
+            {ligne("Prospect", prospect, prospect_id, lien_prospect)}
+            {ligne("Opportunité", opportunite_numero or str(opportunite_id), opportunite_id, lien_opportunite)}
+            {ligne("Devis", devis_numero or str(devis_id), devis_id, lien_devis)}
+          </table>
+        </td></tr>
+        <tr><td style="padding-top:18px;color:#444;font-size:14px;">Le devis est en pièce jointe.</td></tr>
+      </table>
+    </td></tr>
+  </table>
+</body>
+</html>"""
+    pdf = _pdf_bytes(pdf_link)
+    piece = f"devis-{devis_numero or devis_id}.pdf"
+    try:
+        send_html_email(
+            to_email=EMAIL_INTERNE_TOTEM,
+            subject=f"Nouvelle opportunité : {prospect} - TOTEM",
+            html=corps_html,
+            text=texte,
+            attachments=[(piece, pdf)] if pdf else None,
+        )
+    except EmailDeliveryError as exc:
+        logger.error("Récapitulatif totem non envoyé à %s : %s", EMAIL_INTERNE_TOTEM, exc)
 
 
 def attach_sellsy_estimate(db: Session, order: ClientOrder) -> None:

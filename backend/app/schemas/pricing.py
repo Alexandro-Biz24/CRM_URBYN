@@ -28,3 +28,6 @@ class EstimateRequest(BaseModel):
     quantity: int = Field(ge=1)
     cart: list[PricingLineIn] = []
     context: PricingContextIn = PricingContextIn()
+    # "acquisition" : colonnes B, C, D. "location" : loyer mensuel selon duree_mois.
+    grille: str = ""
+    duree_mois: int = 0

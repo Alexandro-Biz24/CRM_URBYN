@@ -438,7 +438,13 @@ def _service_unit(db: Session, path_parts: list[str], name: str, supplier_tva: s
     return priced[0] if priced else Decimal("0")
 
 
-def quote_lines(db: Session, lines: list[CartLineIn], ctx: QuoteContext) -> dict:
+def quote_lines(
+    db: Session,
+    lines: list[CartLineIn],
+    ctx: QuoteContext,
+    *,
+    achat_unites: dict[int, Decimal] | None = None,
+) -> dict:
     ready = [
         item
         for line in lines
@@ -454,12 +460,15 @@ def quote_lines(db: Session, lines: list[CartLineIn], ctx: QuoteContext) -> dict
     install_units = 0
     max_delay = 0
 
+    feuille = achat_unites or {}
     for line in ready:
         if _norm(line.name) == "palette":
             continue
+        if line.family == "totem" and line.product_id in feuille:
+            line.unit_price = feuille[line.product_id]
         products_ht += line.unit_price * line.quantity
         max_delay = max(max_delay, line.delay_days)
-        if line.family == "totem":
+        if line.family == "totem" and line.product_id not in feuille:
             totem_ht_by_supplier[line.supplier_tva] = (
                 totem_ht_by_supplier.get(line.supplier_tva, Decimal("0"))
                 + line.unit_price * line.quantity
@@ -570,6 +579,51 @@ def quote_lines(db: Session, lines: list[CartLineIn], ctx: QuoteContext) -> dict
     }
 
 
+def _loyer_location(db: Session, product_id: int, duree_mois: int) -> Decimal | None:
+    """Loyer mensuel unitaire de la feuille pour la durée demandée."""
+    from app.services.totem_tarif_sheet import cle_produit, lire_tarifs_achat, loyer_mois
+
+    product = db.get(Product, product_id)
+    if product is None:
+        return None
+    cle = cle_produit("", product.product_name)
+    tarif = lire_tarifs_achat().get(cle) if cle else None
+    if tarif is None:
+        return None
+    return Decimal(str(loyer_mois(tarif, duree_mois or 1)))
+
+
+def _unites_achat(db: Session, lines: list[CartLineIn]) -> dict[int, Decimal]:
+    """Prix unitaire de la feuille, selon la quantité totale de totems."""
+    from app.services.totem_tarif_sheet import cle_produit, lire_tarifs_achat
+
+    tarifs = lire_tarifs_achat()
+    total = 0
+    produits: list[tuple[int, str]] = []
+    for line in lines:
+        if line.quantity <= 0 or _product_family(db, line.product_id) != "totem":
+            continue
+        product = db.get(Product, line.product_id)
+        if product is None:
+            continue
+        total += line.quantity
+        produits.append((product.id, product.product_name))
+    unites: dict[int, Decimal] = {}
+    for product_id, nom in produits:
+        cle = cle_produit("", nom)
+        tarif = tarifs.get(cle) if cle else None
+        if tarif is None:
+            continue
+        if total >= 10:
+            montant = tarif.ge10
+        elif total >= 5:
+            montant = tarif.mid
+        else:
+            montant = tarif.lt5
+        unites[product_id] = Decimal(str(montant))
+    return unites
+
+
 def estimate_product(
     db: Session,
     *,
@@ -577,10 +631,16 @@ def estimate_product(
     quantity: int,
     cart: list[CartLineIn],
     ctx: QuoteContext,
+    grille: str = "",
+    duree_mois: int = 0,
 ) -> dict:
     """Une simulation par fournisseur qui propose le produit et a une adresse."""
     offers = offers_repo.latest_offers_for_products(db, [product_id])
-    baseline = quote_lines(db, cart, ctx)
+    achat = _norm(grille) in {"acquisition", "aquisition", "achat"}
+    location = _norm(grille) == "location"
+    loyer = _loyer_location(db, product_id, duree_mois) if location else None
+    baseline_unites = _unites_achat(db, cart) if achat else None
+    baseline = quote_lines(db, cart, ctx, achat_unites=baseline_unites)
     family = _product_family(db, product_id)
     needs_origin = (family == "massif" and ctx.massif_transport) or (
         family == "totem" and ctx.totem_transport
@@ -598,7 +658,12 @@ def estimate_product(
         scenario = cart + [
             CartLineIn(product_id, offer.company_tva_intra_com, quantity)
         ]
-        quoted = quote_lines(db, scenario, ctx)
+        scenario_unites = (
+            _unites_achat(db, scenario)
+            if achat
+            else {product_id: loyer} if loyer is not None else None
+        )
+        quoted = quote_lines(db, scenario, ctx, achat_unites=scenario_unites)
         added = money(quoted["_total"] - baseline["_total"])
         added_shipping = money(quoted["_shipping"] - baseline["_shipping"])
         priced = _offer_unit(db, product_id, offer.company_tva_intra_com)
@@ -606,7 +671,11 @@ def estimate_product(
             {
                 "supplier_tva": offer.company_tva_intra_com,
                 "supplier_name": company.company_name if company else offer.company_tva_intra_com,
-                "unit_price": float(priced[0]) if priced else float(offer.price),
+                "unit_price": (
+                    float(scenario_unites[product_id])
+                    if scenario_unites and product_id in scenario_unites
+                    else float(priced[0]) if priced else float(offer.price)
+                ),
                 "delay_days": int(offer.delai_jours),
                 "added_total": float(added),
                 "added_shipping": float(added_shipping),

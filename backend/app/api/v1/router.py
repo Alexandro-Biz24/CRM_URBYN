@@ -10,11 +10,13 @@ from app.api.v1.endpoints import (
     clients_v2,
     documents,
     metrics,
+    echafaudage,
     ombrage,
     pricing,
     supplier_portal,
     supplier_shipping_payment,
     suppliers,
+    totem_devis,
     suppliers_offers_v2,
     suppliers_v2,
 )
@@ -28,6 +30,8 @@ api_router.include_router(admin.router, prefix="/admin", tags=["admin"])
 api_router.include_router(pricing.router, prefix="/pricing", tags=["pricing"])
 # Solutions d'ombrage : hypothèses, chiffrage patio et demandes avec photos
 api_router.include_router(ombrage.router, prefix="/ombrage", tags=["ombrage"])
+api_router.include_router(totem_devis.router, prefix="/totem", tags=["totem"])
+api_router.include_router(echafaudage.router, prefix="/echafaudage", tags=["echafaudage"])
 
 # Métriques internes & fournisseur (dashboards)
 api_router.include_router(metrics.router, prefix="/metrics", tags=["metrics"])
